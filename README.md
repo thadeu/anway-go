@@ -151,13 +151,14 @@ job, err := anway.NewJob("report.build", []any{42}, anway.Options{
 | `OnDead` | `custom.on_dead` | `DeadHook{Event, Queue}`. `Event` goes out as `jobtype`. |
 | `Custom` | `custom` | The keys of the app. The keys above win over a key with the same name. |
 | `Topics` | One `SUBSCRIBE` for each topic | For `On` only. |
+| `Cron` | One entry of a `SCHEDULE` for each schedule | For `On` only. See [Cron](#cron). |
 
 The event, which is the first argument of `NewJob` and `On`, goes out as `jobtype`.
 
 You can give more than one `Options` value. They merge in order:
 
 - A single value, such as `Queue` or `Retry`: the last value that is set wins.
-- `Topics` add up, in order, with no duplicates.
+- `Topics` and `Cron` add up, in order, with no duplicates.
 - `Custom` maps merge, and a later key wins.
 
 ```go
@@ -166,7 +167,7 @@ defaults := anway.Options{Queue: "mail", Retry: anway.Int(3)}
 job, err := anway.NewJob("email.send", []any{"a@b.com"}, defaults, anway.Options{Retry: anway.Int(10)})
 ```
 
-`On` uses only `Queue`, `Retry`, `ReserveFor`, and `Topics`. The other fields are for a push, and have no effect in `On`.
+`On` uses only `Queue`, `Retry`, `ReserveFor`, `Topics`, and `Cron`. The other fields are for a push, and have no effect in `On`.
 
 ## Topics
 
@@ -226,6 +227,42 @@ return worker.Run(ctx)
 - `Run` sends the subscriptions again at each start, so the worker code sets them. To send one topic to several flows, declare several events, each with the topic.
 - `client.Subscribe(ctx, anway.Subscription{Topic, Queue, Event, Retry, ReserveFor})` and `client.Unsubscribe(ctx, topic, queue, event)` change subscriptions from any app. `ReserveFor` in a `Subscription` is in seconds.
 
+## Cron
+
+Since v0.6.0, an app declares its cron entries in its own code, as Solid Queue recurring tasks do. The server saves them for the tag of the app, and keeps them after a restart. It runs them with the cron entries of its own config. Schedules use UTC.
+
+Declare the entries in the worker, with the `Cron` option and a `Tag`:
+
+```go
+worker := anway.NewWorker("", anway.WorkerOptions{Tag: "shop"})
+
+worker.On("credits.refill", refill, anway.Options{Queue: "billing", Retry: anway.Int(3), Cron: []string{"0 0 * * *"}})
+worker.On("report.daily", report, anway.Options{Cron: []string{"0 6 * * *", "0 18 * * *"}})
+
+return worker.Run(ctx)
+```
+
+- `Run` sends all entries of the worker in one `SCHEDULE` with its `Tag`, before its first fetch. Each job has the event as its type, and the `Queue`, `Retry`, and `ReserveFor` of the declaration.
+- The server replaces all entries of the tag. So an entry that you remove from the code goes away at the next start.
+- A worker with cron entries and no `Tag` does not start: `Run` returns an error. A default tag could join the entries of two apps on one server.
+- A worker with no entries sends no `SCHEDULE`. So to remove the last entry of a tag, call `client.Unschedule(ctx, "shop")` once.
+- All processes with one tag must declare the same entries, because the last `SCHEDULE` wins.
+- The worker also fetches from the queue of each cron job.
+
+Change the entries of a tag from any app, for example from a deploy script:
+
+```go
+err := client.Schedule(ctx, "shop", []anway.CronEntry{
+	{Schedule: "0 0 * * *", Job: anway.CronJob{Event: "credits.refill", Queue: "billing", Retry: anway.Int(3)}},
+})
+```
+
+- `CronJob` has the keys of a cron entry in the server config: `Event` (sent as `type`), `Queue`, `Args`, `Retry`, `ReserveFor` in seconds, and `Custom`.
+- `Schedule` replaces all entries of the tag. No entries removes the tag.
+- A bad schedule, or an entry with no event, is an error, and nothing changes.
+- `client.Unschedule(ctx, tag)` removes all entries of the tag. A missing tag is not an error.
+- `GET /api/v1/schedules` on the server shows each entry with `source` `client` and its tag.
+
 ## Contract
 
 | Group | Operations |
@@ -236,6 +273,7 @@ return worker.Run(ctx)
 | Batches | `BatchNew`, `BatchOpen`, `BatchCommit`, `BatchStatus` |
 | Tracking | `TrackGet`, `TrackSet` |
 | Topics | `Publish`, `PublishBulk`, `Subscribe`, `Unsubscribe` |
+| Cron | `Schedule`, `Unschedule` |
 | Worker | `On`, `Use`, `Run` |
 
 The input keys of `NewJob` and `On` are in [Options](#options). The error kinds are `ErrNotUnique`, `ErrClosed`, `ServerError`, and connection errors. A failed call does not resend, so the app decides whether to repeat it.

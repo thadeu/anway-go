@@ -15,8 +15,8 @@ const defaultQueue = "default"
 // Several sets merge in order. For a single value, the last set that sets it
 // wins: Retry when it is not nil, Queue and UniqueUntil when they are not
 // blank, OnDead when it is not nil, Track when it is true, and the other
-// fields when they are not zero. Topics add up in order, with no duplicates.
-// Custom maps merge, and a later key wins.
+// fields when they are not zero. Topics and Cron add up in order, with no
+// duplicates. Custom maps merge, and a later key wins.
 //
 // Durations go out in seconds. UniqueFor, UniqueUntil, ExpiresIn, ExpiresAt,
 // Track, and OnDead go to the custom hash of the job, and they win over a
@@ -35,6 +35,7 @@ type Options struct {
 	OnDead      *DeadHook
 	Custom      map[string]any
 	Topics      []string
+	Cron        []string
 }
 
 // DeadHook names the job that the server pushes when a job goes to the Dead
@@ -50,9 +51,9 @@ func Int(n int) *int {
 }
 
 // translate merges the option sets in order and turns the contract keys into
-// the wire fields of a job for the event. It also returns the merged topics,
-// which only a declaration uses.
-func translate(event string, sets []Options) (Job, []string) {
+// the wire fields of a job for the event. It also returns the merged options,
+// whose Topics and Cron only a declaration uses.
+func translate(event string, sets []Options) (Job, Options) {
 	merged := mergeOptions(sets)
 
 	job := Job{
@@ -113,7 +114,7 @@ func translate(event string, sets []Options) (Job, []string) {
 
 	job.Custom = custom
 
-	return job, merged.Topics
+	return job, merged
 }
 
 // mergeOptions merges the option sets in order. The result does not share
@@ -175,14 +176,22 @@ func mergeOptions(sets []Options) Options {
 			merged.Custom[key] = value
 		}
 
-		for _, topic := range set.Topics {
-			if !slices.Contains(merged.Topics, topic) {
-				merged.Topics = append(merged.Topics, topic)
-			}
-		}
+		merged.Topics = addUnique(merged.Topics, set.Topics)
+		merged.Cron = addUnique(merged.Cron, set.Cron)
 	}
 
 	return merged
+}
+
+// addUnique adds the values that list does not have yet, in order.
+func addUnique(list, values []string) []string {
+	for _, value := range values {
+		if !slices.Contains(list, value) {
+			list = append(list, value)
+		}
+	}
+
+	return list
 }
 
 // seconds rounds a duration up to whole seconds, because the reserve_for

@@ -1882,3 +1882,160 @@ func TestI04DeclarationWithTopicsSubscribesAndRunsCopies(t *testing.T) {
 		t.Fatalf("the worker must run one copy of each topic: %v", seen)
 	}
 }
+
+// cronView is a cron entry as the HTTP API shows it.
+type cronView struct {
+	Schedule string `json:"schedule"`
+	JobType  string `json:"jobtype"`
+	Queue    string `json:"queue"`
+	Source   string `json:"source"`
+	Tag      string `json:"tag"`
+}
+
+// cron returns the client cron entries of a tag.
+func (s *webServer) cron(t *testing.T, tag string) []cronView {
+	t.Helper()
+
+	var listed struct {
+		Cron []cronView `json:"cron"`
+	}
+
+	if err := json.Unmarshal(s.request(t, http.MethodGet, "/api/v1/schedules", nil), &listed); err != nil {
+		t.Fatal(err)
+	}
+
+	var entries []cronView
+
+	for _, entry := range listed.Cron {
+		if entry.Source == "client" && entry.Tag == tag {
+			entries = append(entries, entry)
+		}
+	}
+
+	return entries
+}
+
+func cronEntry(schedule, event string) CronEntry {
+	return CronEntry{Schedule: schedule, Job: CronJob{Event: event, Queue: "billing", Retry: Int(3), Args: []any{}}}
+}
+
+func TestS01ScheduleReplacesAndUnscheduleRemoves(t *testing.T) {
+	server := startWebServer(t)
+	client := open(t, server.url())
+	ctx := context.Background()
+
+	if err := client.Schedule(ctx, "shop", []CronEntry{cronEntry("0 0 * * *", "credits.refill"), cronEntry("*/5 * * * *", "report")}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.Schedule(ctx, "shop", []CronEntry{cronEntry("0 0 * * *", "credits.refill")}); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := server.cron(t, "shop")
+
+	if len(entries) != 1 || entries[0].JobType != "credits.refill" || entries[0].Queue != "billing" || entries[0].Schedule != "0 0 * * *" {
+		t.Fatalf("a second Schedule must replace the entries of the tag: %+v", entries)
+	}
+
+	if err := client.Schedule(ctx, "shop", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if entries := server.cron(t, "shop"); len(entries) != 0 {
+		t.Fatalf("no entries must remove the tag: %+v", entries)
+	}
+
+	if err := client.Schedule(ctx, "shop", []CronEntry{cronEntry("0 0 * * *", "credits.refill")}); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := client.Unschedule(ctx, "shop"); err != nil {
+			t.Fatalf("Unschedule must not fail, also for a missing tag: %v", err)
+		}
+	}
+
+	if entries := server.cron(t, "shop"); len(entries) != 0 {
+		t.Fatalf("Unschedule must remove the tag: %+v", entries)
+	}
+}
+
+func TestS02BadScheduleChangesNothing(t *testing.T) {
+	server := startWebServer(t)
+	client := open(t, server.url())
+	ctx := context.Background()
+
+	if err := client.Schedule(ctx, "shop", []CronEntry{cronEntry("0 0 * * *", "credits.refill")}); err != nil {
+		t.Fatal(err)
+	}
+
+	refused := [][]CronEntry{
+		{cronEntry("0 0 * * *", "report"), cronEntry("not a schedule", "other")},
+		{cronEntry("0 0 * * *", "")},
+	}
+
+	for _, entries := range refused {
+		if err := client.Schedule(ctx, "shop", entries); err == nil {
+			t.Fatalf("Schedule must fail: %+v", entries)
+		}
+	}
+
+	if err := client.Schedule(ctx, "", []CronEntry{cronEntry("0 0 * * *", "report")}); err == nil {
+		t.Fatal("Schedule with no tag must fail")
+	}
+
+	if entries := server.cron(t, "shop"); len(entries) != 1 || entries[0].JobType != "credits.refill" {
+		t.Fatalf("a refused Schedule must change nothing: %+v", entries)
+	}
+}
+
+func TestS03WorkerSendsItsCronWhenItStarts(t *testing.T) {
+	server := startWebServer(t)
+	worker := NewWorker(server.url(), WorkerOptions{Concurrency: 1, Tag: "shop"})
+	noop := func(context.Context, *Job) error { return nil }
+
+	worker.On("credits.refill", noop, Options{Queue: "billing", Retry: Int(3)}, Options{Cron: []string{"0 0 * * *"}})
+	worker.On("report", noop, Options{Cron: []string{"*/5 * * * *", "0 12 * * *"}})
+	runWorker(t, worker)
+
+	waitFor(t, func() bool { return len(server.cron(t, "shop")) == 3 })
+
+	entries := server.cron(t, "shop")
+	want := []cronView{
+		{Schedule: "0 0 * * *", JobType: "credits.refill", Queue: "billing", Source: "client", Tag: "shop"},
+		{Schedule: "*/5 * * * *", JobType: "report", Queue: "default", Source: "client", Tag: "shop"},
+		{Schedule: "0 12 * * *", JobType: "report", Queue: "default", Source: "client", Tag: "shop"},
+	}
+
+	if !slices.Equal(entries, want) {
+		t.Fatalf("the worker must send all its cron entries with its tag: %+v", entries)
+	}
+
+	untagged := NewWorker(server.url(), WorkerOptions{Concurrency: 1})
+	untagged.On("report", noop, Options{Cron: []string{"0 0 * * *"}})
+
+	if err := untagged.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "Tag") {
+		t.Fatalf("a worker with cron and no tag must not start: %v", err)
+	}
+}
+
+func TestCronDeclarationsMergeAndSetTheRetry(t *testing.T) {
+	worker := NewWorker("", WorkerOptions{Tag: "shop"})
+
+	worker.On("refill", nil, Options{Cron: []string{"0 0 * * *"}, Retry: Int(2), ReserveFor: 90 * time.Second}, Options{Cron: []string{"0 0 * * *", "0 1 * * *"}, Queue: "billing"})
+
+	if len(worker.cron) != 2 || worker.cron[1].Schedule != "0 1 * * *" {
+		t.Fatalf("cron must add up in order, with no duplicates: %+v", worker.cron)
+	}
+
+	job := worker.cron[0].Job
+
+	if job.Event != "refill" || job.Queue != "billing" || *job.Retry != 2 || job.ReserveFor != 90 {
+		t.Fatalf("the cron job must use the declaration: %+v", job)
+	}
+
+	if !slices.Contains(worker.options.Queues, "billing") {
+		t.Fatalf("the worker must fetch from the queue of its cron jobs: %v", worker.options.Queues)
+	}
+}

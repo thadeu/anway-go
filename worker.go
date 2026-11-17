@@ -44,7 +44,8 @@ type Middleware func(next Handler) Handler
 // The web UI shows the worker by Hostname and Tag. A blank Hostname is the
 // machine name. The server saves a change of the threads for this name, so
 // keep it stable across deploys. Tag is a short name for the app or the role
-// of the process, such as "shop".
+// of the process, such as "shop". It is also the tag of the cron entries of
+// the worker, and a worker with cron entries needs it.
 type WorkerOptions struct {
 	Queues          []string
 	Concurrency     int
@@ -87,6 +88,7 @@ type Worker struct {
 	handlers      map[string]Handler
 	middleware    []Middleware
 	subscriptions []Subscription
+	cron          []CronEntry
 
 	// slots counts the slots that run now, in all Run calls.
 	slots atomic.Int64
@@ -137,8 +139,16 @@ func NewWorker(serverURL string, options WorkerOptions) *Worker {
 // topic, the worker records one subscription with the event as the job type
 // and the merged queue, retry, and reserve_for, and Run sends SUBSCRIBE for it
 // before its first FETCH. Each start sends them again, so the code of the
-// worker sets them, as in the Ruby and JS clients. When the declaration has
-// topics or sets a queue, the worker also fetches from that queue. At,
+// worker sets them, as in the Ruby and JS clients.
+//
+// For each schedule in Cron, the worker records one cron entry whose job has
+// the event as its type and the merged queue, retry, and reserve_for. Run
+// sends all entries of the worker in one SCHEDULE with WorkerOptions.Tag
+// before its first FETCH, so the server replaces the entries of the tag with
+// the ones in the code. A worker with no entries sends no SCHEDULE.
+//
+// When the declaration has topics or cron, or sets a queue, the worker also
+// fetches from that queue. At,
 // Backtrace, UniqueFor, UniqueUntil, ExpiresIn, ExpiresAt, Track, OnDead, and
 // Custom are push keys, and they have no effect here.
 //
@@ -150,11 +160,11 @@ func (w *Worker) On(event string, handler Handler, options ...Options) {
 		panic(fmt.Sprintf("anway: multiple handlers for event %q", event))
 	}
 
-	declaration, topics := translate(event, options)
+	declaration, merged := translate(event, options)
 
 	w.handlers[event] = handler
 
-	for _, topic := range topics {
+	for _, topic := range merged.Topics {
 		w.subscriptions = append(w.subscriptions, Subscription{
 			Topic:      topic,
 			Queue:      declaration.Queue,
@@ -164,7 +174,19 @@ func (w *Worker) On(event string, handler Handler, options ...Options) {
 		})
 	}
 
-	fetches := len(topics) > 0 || slices.ContainsFunc(options, func(set Options) bool { return set.Queue != "" })
+	for _, schedule := range merged.Cron {
+		w.cron = append(w.cron, CronEntry{
+			Schedule: schedule,
+			Job: CronJob{
+				Event:      event,
+				Queue:      declaration.Queue,
+				Retry:      declaration.Retry,
+				ReserveFor: declaration.ReserveFor,
+			},
+		})
+	}
+
+	fetches := len(merged.Topics) > 0 || len(merged.Cron) > 0 || slices.ContainsFunc(options, func(set Options) bool { return set.Queue != "" })
 
 	if fetches && !slices.Contains(w.options.Queues, declaration.Queue) {
 		w.options.Queues = append(w.options.Queues, declaration.Queue)
@@ -287,6 +309,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		return err
 	}
 
+	if len(w.cron) > 0 && w.options.Tag == "" {
+		return errors.New("anway: a worker with cron entries needs WorkerOptions.Tag, the name of the app on the server")
+	}
+
 	wid, err := randomID()
 	if err != nil {
 		return err
@@ -324,6 +350,10 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 
 	if err := w.subscribe(ctx, client); err != nil && ctx.Err() == nil {
+		return err
+	}
+
+	if err := w.schedule(ctx, client); err != nil && ctx.Err() == nil {
 		return err
 	}
 
@@ -479,6 +509,19 @@ func (w *Worker) subscribe(ctx context.Context, client *Client) error {
 		if err := client.Subscribe(ctx, subscription); err != nil {
 			return fmt.Errorf("subscribe %s to %s: %w", subscription.Event, subscription.Topic, err)
 		}
+	}
+
+	return nil
+}
+
+// schedule sends all cron entries of the worker in one SCHEDULE for its tag.
+func (w *Worker) schedule(ctx context.Context, client *Client) error {
+	if len(w.cron) == 0 {
+		return nil
+	}
+
+	if err := client.Schedule(ctx, w.options.Tag, w.cron); err != nil {
+		return fmt.Errorf("schedule the cron entries of tag %s: %w", w.options.Tag, err)
 	}
 
 	return nil
