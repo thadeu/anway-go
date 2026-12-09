@@ -1,0 +1,75 @@
+name: Tag
+
+# Makes a release when CI is green on main and a commit since the last tag has
+# a subject like (the most recent one wins, merged commits count):
+#
+#   tag(patch): fix a typo
+#   tag(minor): a new feature
+#   tag(major): a breaking change
+#   tag(0.9.0): an exact version
+#
+# It runs scripts/release.sh, the same script as make tag: the version files,
+# the commit "release: X.Y.Z" and the tag vX.Y.Z.
+
+on:
+  workflow_run:
+    workflows: [ CI ]
+    types: [ completed ]
+    branches: [ main ]
+
+concurrency:
+  group: tag-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Check that main is the tested commit
+        id: fresh
+        run: |
+          if [ "$(git rev-parse HEAD)" = "${{ github.event.workflow_run.head_sha }}" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "main moved on; the next CI run decides"
+          fi
+
+      - name: Read the bump from the commit subjects
+        id: bump
+        if: steps.fresh.outputs.ok == 'true'
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)
+
+          bump=$(git log --format=%s "${last:+$last..}HEAD" | sed -nE 's/^tag\((patch|minor|major|v?[0-9]+\.[0-9]+\.[0-9]+)\): .+/\1/p' | head -n1)
+
+          echo "value=$bump" >> "$GITHUB_OUTPUT"
+
+      - name: Run the release script
+        id: release
+        if: steps.bump.outputs.value != ''
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          scripts/release.sh "${{ steps.bump.outputs.value }}" --yes
+
+          echo "tag=$(git describe --tags --exact-match HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Create the GitHub release
+        if: steps.release.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: gh release create "$TAG" --title "$TAG" --generate-notes --verify-tag
