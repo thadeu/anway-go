@@ -75,7 +75,7 @@ func (s *testServer) start(t *testing.T) {
 	t.Helper()
 
 	s.cmd = exec.Command(serverBinary(t))
-	s.cmd.Env = append(os.Environ(), "BIND_ADDR="+s.addr, "DATA_DIR="+s.dir, "SHUTDOWN_TIMEOUT=1s")
+	s.cmd.Env = append(os.Environ(), "ANWAY_ADDR="+s.addr, "ANWAY_DATA_DIR="+s.dir, "ANWAY_SHUTDOWN_TIMEOUT=1s")
 	s.cmd.Env = append(s.cmd.Env, s.env...)
 
 	if err := s.cmd.Start(); err != nil {
@@ -140,7 +140,7 @@ func TestC01ConnectWithURLAndEnv(t *testing.T) {
 }
 
 func TestC02Password(t *testing.T) {
-	server := startServer(t, "SERVER_PASSWORD=secret")
+	server := startServer(t, "ANWAY_PASSWORD=secret")
 
 	if _, err := open(t, "tcp://:secret@"+server.addr).Info(context.Background()); err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestC03TLS(t *testing.T) {
 	writePEM(t, certFile, "CERTIFICATE", certificate.Certificate[0])
 	writePEM(t, keyFile, "PRIVATE KEY", key)
 
-	server := startServer(t, "TLS_CERT_FILE="+certFile, "TLS_KEY_FILE="+keyFile)
+	server := startServer(t, "ANWAY_TLS_CERT_FILE="+certFile, "ANWAY_TLS_KEY_FILE="+keyFile)
 	roots := x509.NewCertPool()
 	parsed, err := x509.ParseCertificate(certificate.Certificate[0])
 
@@ -1085,7 +1085,7 @@ func startWebServer(t *testing.T) *webServer {
 
 	web := freeAddr(t)
 
-	return &webServer{testServer: startServer(t, "WEB_ADDR="+web, "WEB_TOKEN="+webToken), web: web}
+	return &webServer{testServer: startServer(t, "ANWAY_API_ADDR="+web, "ANWAY_API_TOKEN="+webToken), web: web}
 }
 
 // workerView is a worker as the HTTP API shows it.
