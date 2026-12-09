@@ -53,6 +53,31 @@ for jid, reason := range failures {
 - A refused job does not stop the others.
 - More than 1,000 jobs is an error, and no job goes to the server. Send more jobs in parts of 1,000 or less.
 
+### Async push
+
+`PushAsync` hands the job to a pusher in the client and returns at once, before the server has it. The pusher sends the jobs with `PUSHB`: 100 jobs, or the jobs it has 5ms after the first one. Use it in a request that pushes a job on each call, so that the answer does not wait for the synced write of the server.
+
+```go
+client, err := anway.Open("", anway.ClientOptions{Async: anway.AsyncOptions{
+	OnError: func(jobs []*anway.Job, reason string) { log.Printf("%d jobs not in: %s", len(jobs), reason) },
+}})
+if err != nil {
+	return err
+}
+defer client.Close() // sends the jobs that wait, for at most 5s
+
+if err := client.PushAsync(ctx, job); err != nil {
+	return err
+}
+
+err = client.Flush(ctx) // waits until the server has them
+```
+
+- `AsyncOptions`: `Batch` (100, at most 1,000), `Linger` (5ms), `MaxPending` (10,000), `Retries` (3), `CloseTimeout` (5s) and `OnError`.
+- When `MaxPending` jobs wait, `PushAsync` sends the job with `Push` and waits for it. Memory does not grow.
+- A failed `PUSHB` is sent again after 100ms, 200ms and 400ms. A job that the server refuses, and the jobs of a `PUSHB` whose retries end, go to `OnError`. Without it, the client logs each job with `slog`.
+- **What you trade:** a process that ends before `Flush` or `Close` (a crash, `kill -9`) loses the jobs that wait. Use `Push` for jobs that must never be lost.
+
 ## Worker
 
 ```go

@@ -28,6 +28,8 @@ type ClientOptions struct {
 	TLS      *tls.Config
 	WID      string
 	Labels   []string
+	// Async changes the pusher of PushAsync.
+	Async AsyncOptions
 
 	identity *identity
 }
@@ -62,6 +64,9 @@ type Client struct {
 
 	mu   sync.Mutex
 	size int
+
+	asyncMu sync.Mutex
+	async   *pusher
 }
 
 // Open creates a client. A blank URL uses ANWAY_URL, then the local default.
@@ -139,9 +144,14 @@ func parseURL(raw string) (endpoint, error) {
 	return endpoint{address: parsed.Host, password: password, tls: parsed.Scheme == "tcp+tls"}, nil
 }
 
-// Close closes all idle connections and waits for connections in use.
+// Close sends the jobs of PushAsync first, for at most CloseTimeout, then
+// closes all idle connections and waits for connections in use.
 func (c *Client) Close() error {
+	var err error
+
 	c.once.Do(func() {
+		err = c.closePusher()
+
 		close(c.closed)
 
 		c.mu.Lock()
@@ -155,7 +165,7 @@ func (c *Client) Close() error {
 		}
 	})
 
-	return nil
+	return err
 }
 
 // call runs one command on a pooled connection. A broken connection closes,
