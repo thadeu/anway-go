@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -46,6 +47,10 @@ type Middleware func(next Handler) Handler
 // keep it stable across deploys. Tag is a short name for the app or the role
 // of the process, such as "shop". It is also the tag of the cron entries of
 // the worker, and a worker with cron entries needs it.
+//
+// Name is an optional label that the web UI shows in place of hostname:pid,
+// such as "Mailer". A blank Name uses ANWAY_WORKER_NAME. It is only a
+// label: the server never uses it as a key.
 type WorkerOptions struct {
 	Queues          []string
 	Concurrency     int
@@ -53,6 +58,7 @@ type WorkerOptions struct {
 	Autoscale       *Autoscale
 	Hostname        string
 	Tag             string
+	Name            string
 	ShutdownTimeout time.Duration
 	CancelGrace     time.Duration
 	Labels          []string
@@ -332,6 +338,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	options.identity = &identity{
 		Hostname:       w.options.Hostname,
 		Tag:            w.options.Tag,
+		Name:           workerName(w.options.Name),
 		Queues:         queues,
 		Concurrency:    w.options.Concurrency,
 		Autoscale:      w.options.Autoscale,
@@ -669,4 +676,14 @@ func newPanicError(value any) *panicError {
 
 func errorType(err error) string {
 	return strings.TrimPrefix(fmt.Sprintf("%T", err), "*")
+}
+
+// workerName is the label of the worker in HELLO: the option, else
+// ANWAY_WORKER_NAME, else none.
+func workerName(option string) string {
+	if name := strings.TrimSpace(option); name != "" {
+		return name
+	}
+
+	return strings.TrimSpace(os.Getenv("ANWAY_WORKER_NAME"))
 }

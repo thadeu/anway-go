@@ -29,6 +29,7 @@ type hello struct {
 
 	Concurrency    int        `json:"concurrency,omitempty"`
 	Tag            string     `json:"tag,omitempty"`
+	Name           string     `json:"name,omitempty"`
 	Queues         []string   `json:"queues,omitempty"`
 	Autoscale      *Autoscale `json:"autoscale,omitempty"`
 	MaxConcurrency int        `json:"max_concurrency,omitempty"`
@@ -117,6 +118,7 @@ func (c *conn) handshake(target endpoint, options ClientOptions) error {
 
 		request.Concurrency = worker.Concurrency
 		request.Tag = worker.Tag
+		request.Name = worker.Name
 		request.Queues = worker.Queues
 		request.Autoscale = worker.Autoscale
 		request.MaxConcurrency = worker.MaxConcurrency

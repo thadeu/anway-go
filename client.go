@@ -39,6 +39,7 @@ type ClientOptions struct {
 type identity struct {
 	Hostname       string
 	Tag            string
+	Name           string
 	Queues         []string
 	Concurrency    int
 	Autoscale      *Autoscale

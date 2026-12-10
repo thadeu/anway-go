@@ -132,10 +132,11 @@ worker := anway.NewWorker("", anway.WorkerOptions{
 | `Autoscale` | nil (off) | `&anway.Autoscale{Min, Max}` starts the worker with autoscale on. A zero `Min` is `Concurrency`. The server lowers a `Max` above `MaxConcurrency` to it. |
 | `Hostname` | The machine name | The web UI shows the worker by hostname and tag. |
 | `Tag` | None | A short name for the app or the role of the process, such as `shop`. |
+| `Name` | `ANWAY_WORKER_NAME`, else none | An optional label that the web UI shows in place of `hostname:pid`, such as `Mailer`. It is only a label: the hostname and the tag stay the identity of the worker. |
 
 How the worker obeys the server:
 
-- Each `BEAT` sends the count that runs now, also the first `BEAT` at start. `HELLO` sends the hostname, pid, `Concurrency`, queues, tag, autoscale, and `MaxConcurrency`. A field that is not set is not sent.
+- Each `BEAT` sends the count that runs now, also the first `BEAT` at start. `HELLO` sends the hostname, pid, `Concurrency`, queues, tag, name, autoscale, and `MaxConcurrency`. A field that is not set is not sent.
 - When the server asks for more threads, the worker starts goroutines at once. When it asks for fewer, goroutines stop after their job. The worker never stops a running job to scale down.
 - A stop that is still pending is canceled first when the server asks for more threads again.
 - The connection pool grows with the count. It does not shrink.

@@ -1362,6 +1362,7 @@ func TestW12HelloIdentityAndAReplyWithStateAndConcurrency(t *testing.T) {
 		Autoscale:      &Autoscale{Max: 8},
 		Hostname:       "worker.1",
 		Tag:            "shop",
+		Name:           "Mailer",
 		BeatInterval:   50 * time.Millisecond,
 	})
 
@@ -1378,6 +1379,7 @@ func TestW12HelloIdentityAndAReplyWithStateAndConcurrency(t *testing.T) {
 	identity := map[string]any{
 		"hostname":        "worker.1",
 		"tag":             "shop",
+		"name":            "Mailer",
 		"concurrency":     2.0,
 		"queues":          []any{"critical", "default"},
 		"autoscale":       map[string]any{"max": 8.0},
