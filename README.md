@@ -289,6 +289,23 @@ err := client.Schedule(ctx, "shop", []anway.CronEntry{
 - `client.Unschedule(ctx, tag)` removes all entries of the tag. A missing tag is not an error.
 - `GET /api/v1/schedules` on the server shows each entry with `source` `client` and its tag.
 
+## Connections
+
+A connection never stays broken. A proxy or a NAT on the path can drop an idle connection with no notice, and a server can restart. The client recovers by itself:
+
+- **Retry.** A command that fails with a connection error (EOF, reset, broken pipe, TLS error, timeout, failed handshake) closes that connection and goes again on a new one: at once for the first 3 attempts, then with backoff from 100ms to 5s with jitter, until `ReconnectTimeout`. The new connection sends `HELLO` again, with the worker identity.
+- **Idle check.** A pooled connection unused for longer than `IdleTimeout` closes, and the next command opens a new one.
+- **TCP keepalive.** Each socket has keepalive on, with `KeepAlive` as the idle time and the probe interval, and 4 probes.
+- **Workers.** `Run` waits for a server that is down at start, and a slot fetches again after any error, with backoff from 1s to 30s. Subscriptions and cron entries are on the server, so a restart keeps them.
+
+| `ClientOptions` field | Default | Effect |
+|---|---|---|
+| `ReconnectTimeout` | `30s` | How long one call tries again after a connection loss. Negative: no retry. |
+| `IdleTimeout` | `30s` | A pooled connection idle for longer is opened again. Negative: no idle check. |
+| `KeepAlive` | `15s` | TCP keepalive idle time and interval. Negative: keepalive off. |
+
+Push and PushBulk send the same jid again after a connection loss. When the server replies that it already has the jid, the first send got in, so the call is a success. A job with a unique lock can get `ErrNotUnique` from its own first send in this case, because the server can not tell the two sends apart. An `Ack` or `Fail` whose reply was lost can get a `ServerError` on the second send, and a `Fetch` whose reply was lost leaves its job reserved until the reservation ends.
+
 ## Contract
 
 | Group | Operations |
@@ -302,7 +319,7 @@ err := client.Schedule(ctx, "shop", []anway.CronEntry{
 | Cron | `Schedule`, `Unschedule` |
 | Worker | `On`, `Use`, `Run` |
 
-The input keys of `NewJob` and `On` are in [Options](#options). The error kinds are `ErrNotUnique`, `ErrClosed`, `ServerError`, and connection errors. A failed call does not resend, so the app decides whether to repeat it.
+The input keys of `NewJob` and `On` are in [Options](#options). The error kinds are `ErrNotUnique`, `ErrClosed`, `ServerError`, and connection errors. A server reply (`ServerError`, `ErrNotUnique`) never goes again. A connection error goes again by itself, as [Connections](#connections) shows, and the caller gets it only after `ReconnectTimeout`.
 
 ## Tests
 

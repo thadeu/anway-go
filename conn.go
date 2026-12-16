@@ -38,14 +38,18 @@ type hello struct {
 type conn struct {
 	raw    net.Conn
 	reader *bufio.Reader
+
+	// used is the end of the last command, for the idle check of the pool.
+	used time.Time
 }
 
 func dial(ctx context.Context, target endpoint, options ClientOptions) (*conn, error) {
-	dialer := &net.Dialer{Timeout: options.Timeout}
+	dialer := &net.Dialer{Timeout: options.Timeout, KeepAlive: options.KeepAlive, KeepAliveConfig: keepAlive(options.KeepAlive)}
 
 	raw, err := dialer.DialContext(ctx, "tcp", target.address)
+
 	if err != nil {
-		return nil, err
+		return nil, &transportError{err}
 	}
 
 	if target.tls {
@@ -75,7 +79,20 @@ func dial(ctx context.Context, target endpoint, options ClientOptions) (*conn, e
 
 	raw.SetDeadline(time.Time{})
 
+	current.used = time.Now()
+
 	return current, nil
+}
+
+// keepAlive turns on TCP keepalive, so the system finds a dead path and the
+// next command fails at once, not after a timeout. A negative period turns it
+// off.
+func keepAlive(period time.Duration) net.KeepAliveConfig {
+	if period < 0 {
+		return net.KeepAliveConfig{Enable: false, Idle: -1, Interval: -1, Count: -1}
+	}
+
+	return net.KeepAliveConfig{Enable: true, Idle: period, Interval: period, Count: keepAliveProbes}
 }
 
 func (c *conn) handshake(target endpoint, options ClientOptions) error {

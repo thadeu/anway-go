@@ -30,6 +30,18 @@ type ClientOptions struct {
 	Labels   []string
 	// Async changes the pusher of PushAsync.
 	Async AsyncOptions
+	// KeepAlive is the TCP keepalive idle time and probe interval of each
+	// connection. Default 15s. A negative value turns keepalive off.
+	KeepAlive time.Duration
+	// IdleTimeout closes a pooled connection that was not used for this
+	// long, and the next command opens a new one. A proxy or a NAT on the
+	// path can drop an idle connection with no notice. Default 30s. A
+	// negative value keeps idle connections.
+	IdleTimeout time.Duration
+	// ReconnectTimeout is how long one call tries again after a connection
+	// loss: first on new connections at once, then with backoff from 100ms
+	// to 5s. Default 30s. A negative value turns the retry off.
+	ReconnectTimeout time.Duration
 
 	identity *identity
 }
@@ -98,6 +110,18 @@ func openClient(serverURL string, options ClientOptions, capacity int) (*Client,
 
 	if options.Timeout <= 0 {
 		options.Timeout = defaultTimeout
+	}
+
+	if options.KeepAlive == 0 {
+		options.KeepAlive = defaultKeepAlive
+	}
+
+	if options.IdleTimeout == 0 {
+		options.IdleTimeout = defaultIdleTimeout
+	}
+
+	if options.ReconnectTimeout == 0 {
+		options.ReconnectTimeout = defaultReconnectTimeout
 	}
 
 	client := &Client{
@@ -169,9 +193,53 @@ func (c *Client) Close() error {
 	return err
 }
 
-// call runs one command on a pooled connection. A broken connection closes,
-// and the next call opens a new one.
+// call runs one command on a pooled connection, and sends it again after a
+// connection loss, as send describes.
 func (c *Client) call(ctx context.Context, verb string, argument any, wait time.Duration) (string, error) {
+	reply, _, err := c.send(ctx, verb, argument, wait)
+
+	return reply, err
+}
+
+// send runs one command, and returns true when it went out more than once.
+// A connection error closes the connection, and the command goes again on a
+// new one: at once for the first attempts, because an idle connection that a
+// proxy dropped fails at the first use, then with backoff, until
+// ReconnectTimeout. A reply of the server, such as -ERR or NOTUNIQUE, never
+// goes again.
+func (c *Client) send(ctx context.Context, verb string, argument any, wait time.Duration) (string, bool, error) {
+	started := time.Now()
+
+	for attempt := 0; ; attempt++ {
+		reply, err := c.attempt(ctx, verb, argument, wait, attempt > 0)
+
+		if !isConnectionError(err) || c.options.ReconnectTimeout < 0 {
+			return reply, attempt > 0, err
+		}
+
+		if time.Since(started) >= c.options.ReconnectTimeout {
+			return "", attempt > 0, err
+		}
+
+		if attempt+1 < staleAttempts {
+			continue
+		}
+
+		pause := backoff(attempt+1-staleAttempts, backoffBase, backoffLimit)
+
+		if !sleepContext(ctx, c.closed, pause) {
+			if ctx.Err() != nil {
+				return "", true, ctx.Err()
+			}
+
+			return "", true, ErrClosed
+		}
+	}
+}
+
+// attempt runs one command once. fresh opens a new connection in place of
+// the pooled one, because a retry must not hit another stale connection.
+func (c *Client) attempt(ctx context.Context, verb string, argument any, wait time.Duration, fresh bool) (string, error) {
 	var current *conn
 
 	select {
@@ -188,8 +256,14 @@ func (c *Client) call(ctx context.Context, verb string, argument any, wait time.
 		return "", ctx.Err()
 	}
 
+	if current != nil && (fresh || c.idle(current)) {
+		current.close()
+		current = nil
+	}
+
 	if current == nil {
 		opened, err := dial(ctx, c.target, c.options)
+
 		if err != nil {
 			c.slots <- nil
 
@@ -218,9 +292,15 @@ func (c *Client) call(ctx context.Context, verb string, argument any, wait time.
 		return "", err
 	}
 
+	current.used = time.Now()
 	c.slots <- current
 
 	return reply, err
+}
+
+// idle reports a connection that was not used for longer than IdleTimeout.
+func (c *Client) idle(current *conn) bool {
+	return c.options.IdleTimeout > 0 && time.Since(current.used) > c.options.IdleTimeout
 }
 
 func (c *Client) callJSON(ctx context.Context, verb string, argument, target any) error {
@@ -233,8 +313,17 @@ func (c *Client) callJSON(ctx context.Context, verb string, argument, target any
 }
 
 // Push sends a job. It returns ErrNotUnique when a unique lock blocks it.
+//
+// After a connection loss, Push sends the job again with the same jid. When
+// the server then replies that it has the jid, the first send got in, and
+// Push returns nil. A unique job can then get ErrNotUnique from its own first
+// send, because the server can not tell the two apart.
 func (c *Client) Push(ctx context.Context, job *Job) error {
-	_, err := c.call(ctx, "PUSH", job, 0)
+	_, again, err := c.send(ctx, "PUSH", job, 0)
+
+	if again && isDuplicateJob(err) {
+		return nil
+	}
 
 	return err
 }
@@ -255,7 +344,25 @@ func (c *Client) PushBulk(ctx context.Context, jobs []*Job) (map[string]string, 
 		return failures, nil
 	}
 
-	return failures, c.callJSON(ctx, "PUSHB", jobs, &failures)
+	reply, again, err := c.send(ctx, "PUSHB", jobs, 0)
+
+	if err != nil {
+		return failures, err
+	}
+
+	if err := json.Unmarshal([]byte(reply), &failures); err != nil {
+		return failures, err
+	}
+
+	if again {
+		for jid, reason := range failures {
+			if strings.Contains(reason, duplicateReason) {
+				delete(failures, jid)
+			}
+		}
+	}
+
+	return failures, nil
 }
 
 // Fetch returns the next job, or nil when no job arrives in about 2 seconds.

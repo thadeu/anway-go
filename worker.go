@@ -20,6 +20,7 @@ const (
 	defaultCancelGrace = 5 * time.Second
 	beatInterval       = 15 * time.Second
 	errorPause         = time.Second
+	errorPauseLimit    = 30 * time.Second
 	emptyFetchMinimum  = 200 * time.Millisecond
 	backtraceLines     = 30
 	maxThreads         = 1000
@@ -351,16 +352,9 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	defer client.Close()
 
-	first, err := client.Heartbeat(ctx, "", w.options.Concurrency)
+	first, err := w.start(ctx, client)
+
 	if err != nil && ctx.Err() == nil {
-		return err
-	}
-
-	if err := w.subscribe(ctx, client); err != nil && ctx.Err() == nil {
-		return err
-	}
-
-	if err := w.schedule(ctx, client); err != nil && ctx.Err() == nil {
 		return err
 	}
 
@@ -404,6 +398,40 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.shutdown(current)
 
 	return nil
+}
+
+// start sends the first BEAT, the subscriptions, and the cron entries. A
+// server that is down or a lost connection does not stop the worker: start
+// tries again with backoff until ctx ends. A reply of the server, such as a
+// bad schedule, is an error.
+func (w *Worker) start(ctx context.Context, client *Client) (Heartbeat, error) {
+	for failures := 0; ; failures++ {
+		first, err := w.announce(ctx, client)
+
+		if err == nil || !isConnectionError(err) || ctx.Err() != nil {
+			return first, err
+		}
+
+		w.options.Logger.Warn("cannot reach the server, trying again", "error", err)
+
+		if !sleepContext(ctx, nil, backoff(failures, errorPause, errorPauseLimit)) {
+			return first, ctx.Err()
+		}
+	}
+}
+
+func (w *Worker) announce(ctx context.Context, client *Client) (Heartbeat, error) {
+	first, err := client.Heartbeat(ctx, "", w.options.Concurrency)
+
+	if err != nil {
+		return first, err
+	}
+
+	if err := w.subscribe(ctx, client); err != nil {
+		return first, err
+	}
+
+	return first, w.schedule(ctx, client)
 }
 
 // limit is the most slots that the worker can run.
@@ -573,18 +601,26 @@ func waitFinished(finished <-chan struct{}, timeout time.Duration) bool {
 // fetchLoop is one slot. It never cancels a fetch in progress. A canceled
 // fetch can lose its reply, and the job then waits for its reservation to
 // expire. A slot that must stop does so only between jobs, so its job always
-// finishes and is reported.
+// finishes and is reported. A failed fetch never ends the slot: it waits
+// with backoff, up to errorPauseLimit, and fetches again.
 func (w *Worker) fetchLoop(current *session) {
+	failures := 0
+
 	for !current.stopped() && !current.retire() {
 		started := time.Now()
 
 		job, err := current.client.Fetch(context.Background(), current.queues...)
+
 		if err != nil {
 			w.options.Logger.Warn("fetch failed", "error", err)
-			current.pause(errorPause)
+
+			current.pause(backoff(failures, errorPause, errorPauseLimit))
+			failures++
 
 			continue
 		}
+
+		failures = 0
 
 		if job != nil {
 			w.process(current, job)
