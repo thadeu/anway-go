@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,7 +41,7 @@ type ClientOptions struct {
 	IdleTimeout time.Duration
 	// ReconnectTimeout is how long one call tries again after a connection
 	// loss: first on new connections at once, then with backoff from 100ms
-	// to 5s. Default 30s. A negative value turns the retry off.
+	// to 2s. Default 30s. A negative value turns the retry off.
 	ReconnectTimeout time.Duration
 
 	identity *identity
@@ -80,6 +81,12 @@ type Client struct {
 
 	asyncMu sync.Mutex
 	async   *pusher
+
+	// lost is set by a connection loss, and reconnects counts the calls
+	// that then succeeded on a new connection, so a worker knows when to
+	// send its subscriptions and cron entries again.
+	lost       atomic.Bool
+	reconnects atomic.Int64
 }
 
 // Open creates a client. A blank URL uses ANWAY_URL, then the local default.
@@ -261,7 +268,9 @@ func (c *Client) attempt(ctx context.Context, verb string, argument any, wait ti
 		current = nil
 	}
 
-	if current == nil {
+	dialed := current == nil
+
+	if dialed {
 		opened, err := dial(ctx, c.target, c.options)
 
 		if err != nil {
@@ -285,6 +294,8 @@ func (c *Client) attempt(ctx context.Context, verb string, argument any, wait ti
 		current.close()
 		c.slots <- nil
 
+		c.lost.Store(true)
+
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -294,6 +305,10 @@ func (c *Client) attempt(ctx context.Context, verb string, argument any, wait ti
 
 	current.used = time.Now()
 	c.slots <- current
+
+	if dialed && c.lost.Swap(false) {
+		c.reconnects.Add(1)
+	}
 
 	return reply, err
 }

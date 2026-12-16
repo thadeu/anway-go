@@ -293,10 +293,10 @@ err := client.Schedule(ctx, "shop", []anway.CronEntry{
 
 A connection never stays broken. A proxy or a NAT on the path can drop an idle connection with no notice, and a server can restart. The client recovers by itself:
 
-- **Retry.** A command that fails with a connection error (EOF, reset, broken pipe, TLS error, timeout, failed handshake) closes that connection and goes again on a new one: at once for the first 3 attempts, then with backoff from 100ms to 5s with jitter, until `ReconnectTimeout`. The new connection sends `HELLO` again, with the worker identity.
+- **Retry.** A command that fails with a connection error (EOF, reset, broken pipe, TLS error, timeout, failed handshake) closes that connection and goes again on a new one: at once for the first 3 attempts, then with backoff from 100ms, doubling up to 2s, with jitter, until `ReconnectTimeout` (default 30s). A negative `ReconnectTimeout` turns the retry off: the first connection error is the error of the call. The new connection sends `HELLO` again, with the worker identity.
 - **Idle check.** A pooled connection unused for longer than `IdleTimeout` closes, and the next command opens a new one.
 - **TCP keepalive.** Each socket has keepalive on, with `KeepAlive` as the idle time and the probe interval, and 4 probes.
-- **Workers.** `Run` waits for a server that is down at start, and a slot fetches again after any error, with backoff from 1s to 30s. Subscriptions and cron entries are on the server, so a restart keeps them.
+- **Workers.** `Run` waits for a server that is down at start, and a slot fetches again after any error, with backoff from 1s to 30s. After a call succeeds on a new connection after a connection loss, the worker sends its `SUBSCRIBE` commands and its `SCHEDULE` (tag and all cron entries) again, before its next `FETCH` or at its next beat. Both commands are idempotent, and a server that lost its data gets them back.
 
 | `ClientOptions` field | Default | Effect |
 |---|---|---|

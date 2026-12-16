@@ -17,7 +17,7 @@ const (
 	keepAliveProbes         = 4
 	staleAttempts           = 3
 	backoffBase             = 100 * time.Millisecond
-	backoffLimit            = 5 * time.Second
+	backoffLimit            = 2 * time.Second
 )
 
 // isConnectionError reports an error of the connection, not a reply of the

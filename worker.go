@@ -219,6 +219,11 @@ type session struct {
 	finished   chan struct{}
 	slots      sync.WaitGroup
 
+	// declareMu guards declared, the reconnects of the client when the
+	// worker last sent its subscriptions and cron entries.
+	declareMu sync.Mutex
+	declared  int64
+
 	// mu guards running, concurrency, and retiring.
 	mu          sync.Mutex
 	running     map[string]*Job
@@ -352,6 +357,8 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	defer client.Close()
 
+	declared := client.reconnects.Load()
+
 	first, err := w.start(ctx, client)
 
 	if err != nil && ctx.Err() == nil {
@@ -370,6 +377,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		finished:    make(chan struct{}),
 		running:     map[string]*Job{},
 		concurrency: w.options.Concurrency,
+		declared:    declared,
 	}
 
 	for range w.options.Concurrency {
@@ -447,11 +455,14 @@ func (w *Worker) limit() int {
 // returns the new state, and true at terminate.
 func (w *Worker) beat(ctx context.Context, current *session, state string) (string, bool) {
 	reply, err := current.client.Heartbeat(ctx, state, current.threads())
+
 	if err != nil {
 		w.options.Logger.Warn("beat failed", "error", err)
 
 		return state, false
 	}
+
+	w.redeclare(ctx, current)
 
 	return w.obey(ctx, current, reply, state)
 }
@@ -549,6 +560,37 @@ func (w *Worker) subscribe(ctx context.Context, client *Client) error {
 	return nil
 }
 
+// redeclare sends the subscriptions and the cron entries again after the
+// client reconnected, because the server can have lost them, for example
+// with its data. Both commands are idempotent. A failure waits for the next
+// reconnect check, before the next fetch or at the next beat.
+func (w *Worker) redeclare(ctx context.Context, current *session) {
+	reconnects := current.client.reconnects.Load()
+
+	current.declareMu.Lock()
+	defer current.declareMu.Unlock()
+
+	if reconnects == current.declared {
+		return
+	}
+
+	w.options.Logger.Info("reconnected, sending the subscriptions and cron entries again")
+
+	if err := w.subscribe(ctx, current.client); err != nil {
+		w.options.Logger.Warn("subscribe after a reconnect failed", "error", err)
+
+		return
+	}
+
+	if err := w.schedule(ctx, current.client); err != nil {
+		w.options.Logger.Warn("schedule after a reconnect failed", "error", err)
+
+		return
+	}
+
+	current.declared = reconnects
+}
+
 // schedule sends all cron entries of the worker in one SCHEDULE for its tag.
 func (w *Worker) schedule(ctx context.Context, client *Client) error {
 	if len(w.cron) == 0 {
@@ -607,6 +649,8 @@ func (w *Worker) fetchLoop(current *session) {
 	failures := 0
 
 	for !current.stopped() && !current.retire() {
+		w.redeclare(context.Background(), current)
+
 		started := time.Now()
 
 		job, err := current.client.Fetch(context.Background(), current.queues...)

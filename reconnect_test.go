@@ -339,3 +339,39 @@ func TestR08WorkerStartsBeforeTheServerAndSurvivesARestart(t *testing.T) {
 		t.Fatal("the worker did not stop")
 	}
 }
+
+func TestR09BackoffStopsAtTwoSeconds(t *testing.T) {
+	for range 100 {
+		if pause := backoff(20, backoffBase, backoffLimit); pause < time.Second || pause > 2*time.Second {
+			t.Fatalf("the pause must stay between 1s and 2s: %v", pause)
+		}
+	}
+}
+
+// After a restart with a new data dir, the server has no subscriptions and
+// no cron entries. The worker must send them again after it reconnects.
+func TestR10WorkerDeclaresAgainAfterARestartWithANewDataDir(t *testing.T) {
+	server := startWebServer(t)
+	client := open(t, server.url())
+	worker := NewWorker(server.url(), WorkerOptions{Concurrency: 1, Tag: "shop", BeatInterval: 100 * time.Millisecond})
+	log := &eventLog{counts: map[string]int{}}
+	noop := func(context.Context, *Job) error { return nil }
+
+	worker.On("chat.broadcast", log.handler("msg-"), Options{Queue: "realtime", Topics: []string{chatTopic}})
+	worker.On("report", noop, Options{Cron: []string{"0 0 * * *"}})
+	runWorker(t, worker)
+
+	waitSubscribed(t, client, 1)
+	waitFor(t, func() bool { return len(server.cron(t, "shop")) == 1 })
+
+	server.stop()
+	server.dir = t.TempDir()
+	server.start(t)
+
+	waitSubscribed(t, client, 1)
+	waitFor(t, func() bool { return len(server.cron(t, "shop")) == 1 })
+
+	publish(t, client, PublishOptions{ID: "msg-1"}, "hi")
+
+	waitFor(t, func() bool { return log.snapshot()["msg-1"] == 1 })
+}
